@@ -113,4 +113,153 @@ def save(data: dict) -> list[Path]:
         )
         paths.append(path)
 
+    rt_ids = extract_retweeted_ids(tweets)
+    if rt_ids:
+        save_retweeted_ids(rt_ids)
+
+    return paths
+
+
+def extract_retweeted_ids(tweets: list[dict]) -> set[str]:
+    """ツイート群から純粋なリツイート元のツイート ID を抽出する"""
+    rt_ids: set[str] = set()
+    for tweet in tweets:
+        for ref in tweet.get("referenced_tweets", []):
+            if ref.get("type") == "retweeted" and ref.get("id"):
+                rt_ids.add(str(ref["id"]))
+    return rt_ids
+
+
+def _retweeted_ids_path() -> Path:
+    return _cache_dir() / "retweeted_ids.json"
+
+
+def load_retweeted_ids() -> set[str]:
+    """保存済み + 日次キャッシュ JSON 内のリツイート元ツイート ID の集合を返す"""
+    rt_ids: set[str] = set()
+
+    state_path = _retweeted_ids_path()
+    if state_path.exists():
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("retweeted_ids"), list):
+                rt_ids.update(str(i) for i in data["retweeted_ids"])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    cache_dir = _cache_dir()
+    if cache_dir.exists():
+        for path in cache_dir.glob("[0-9]" * 8 + ".json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("tweets"), list):
+                rt_ids.update(extract_retweeted_ids(data["tweets"]))
+
+    return rt_ids
+
+
+def save_retweeted_ids(retweeted_ids: set[str]) -> Path:
+    """リツイート元ツイート ID を既存とマージして保存する"""
+    existing: set[str] = set()
+    path = _retweeted_ids_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("retweeted_ids"), list):
+                existing = {str(i) for i in data["retweeted_ids"]}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+    merged = sorted(existing | retweeted_ids)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"retweeted_ids": merged}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _likes_state_path() -> Path:
+    return _cache_dir() / "likes_state.json"
+
+
+def _likes_cache_path(date_str: str) -> Path:
+    return _cache_dir() / "likes" / f"{date_str.replace('-', '')}.json"
+
+
+def load_liked_ids() -> set[str]:
+    """取得済みいいねツイート ID の集合を返す"""
+    path = _likes_state_path()
+    if not path.exists():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    ids = data.get("liked_ids", [])
+    if not isinstance(ids, list):
+        return set()
+    return {str(i) for i in ids}
+
+
+def save_liked_ids(liked_ids: set[str]) -> Path:
+    """取得済みいいねツイート ID を既存とマージして保存する"""
+    existing = load_liked_ids()
+    merged = sorted(existing | liked_ids)
+    path = _likes_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"liked_ids": merged}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return path
+
+
+def load_likes_for_date(date_str: str) -> dict | None:
+    """指定日 (YYYY-MM-DD) のいいねキャッシュを読み込む"""
+    path = _likes_cache_path(date_str)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not _validate_cache(data):
+        return None
+    return data
+
+
+def save_likes(data: dict) -> list[Path]:
+    """いいねツイートを元の投稿日 (JST) ごとにマージ保存する"""
+    tweets = data.get("tweets", [])
+    includes = data.get("includes", {})
+    groups = _group_tweets_by_date(tweets)
+    paths: list[Path] = []
+
+    for date_str, day_tweets in groups.items():
+        path = _likes_cache_path(date_str)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        existing = load_likes_for_date(date_str)
+        if existing:
+            existing_ids = {t["id"] for t in existing["tweets"]}
+            merged_tweets = list(existing["tweets"])
+            for t in day_tweets:
+                if t["id"] not in existing_ids:
+                    merged_tweets.append(t)
+                    existing_ids.add(t["id"])
+            merged_includes = _merge_includes(existing.get("includes", {}), includes)
+        else:
+            merged_tweets = day_tweets
+            merged_includes = includes
+
+        day_data = {"tweets": merged_tweets, "includes": merged_includes}
+        path.write_text(
+            json.dumps(day_data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        paths.append(path)
+
     return paths

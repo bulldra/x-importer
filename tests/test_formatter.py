@@ -10,10 +10,13 @@ from x_importer.formatter import (
     _format_tweet_body,
     _is_plain_retweet,
     _sanitize_md_link_text,
+    filter_retweeted_likes,
     format_day,
+    format_liked_tweet,
     format_thread,
     format_tweet,
     group_tweets_by_date,
+    write_liked_markdown_files,
     write_markdown_files,
 )
 
@@ -610,3 +613,138 @@ class TestWriteMarkdownFiles:
         names = {f.name for f in files}
         assert "x-post-2026-02-20.md" in names
         assert "x-post-2026-02-21.md" in names
+
+    def test_preserves_existing_likes_section_on_overwrite(self, tmp_path, sample_tweet):
+        liked = [
+            make_tweet(
+                id="555",
+                text="いいねした投稿",
+                created_at="2026-02-20T01:00:00+00:00",
+                author_id="900",
+            )
+        ]
+        includes = {"users": [{"id": "900", "username": "liked_author"}]}
+        write_markdown_files([sample_tweet], {}, tmp_path, "testuser")
+        write_liked_markdown_files(liked, includes, tmp_path)
+
+        # 自分の投稿を再出力しても ## Likes が保持されること
+        write_markdown_files([sample_tweet], {}, tmp_path, "testuser")
+        content = (tmp_path / "x-post-2026-02-20.md").read_text(encoding="utf-8")
+        assert "## Likes" in content
+        assert "https://x.com/liked_author/status/555" in content
+        assert "いいねした投稿" in content
+
+
+class TestFormatLikedTweet:
+    def test_formats_with_author_and_url(self):
+        tweet = make_tweet(
+            id="777",
+            text="素晴らしい記事",
+            created_at="2026-02-20T01:00:00+00:00",
+            author_id="42",
+        )
+        result = format_liked_tweet(tweet, {"42": "alice"}, {})
+        assert "### [2026-02-20 10:00](https://x.com/alice/status/777) @alice" in result
+        assert "素晴らしい記事" in result
+
+    def test_fallback_url_without_author(self):
+        tweet = make_tweet(id="777", text="本文", created_at="2026-02-20T01:00:00+00:00")
+        result = format_liked_tweet(tweet, {}, {})
+        assert "### [2026-02-20 10:00](https://x.com/i/status/777)" in result
+
+
+class TestWriteLikedMarkdownFiles:
+    def test_creates_new_file_when_no_own_posts(self, tmp_path):
+        liked = [
+            make_tweet(
+                id="801",
+                text="他人の投稿",
+                created_at="2026-02-10T02:00:00+00:00",
+                author_id="10",
+            )
+        ]
+        includes = {"users": [{"id": "10", "username": "bob"}]}
+        files = write_liked_markdown_files(liked, includes, tmp_path)
+        assert len(files) == 1
+        assert files[0].name == "x-post-2026-02-10.md"
+        content = files[0].read_text(encoding="utf-8")
+        assert "date: 2026-02-10" in content
+        assert "## Likes" in content
+        assert "@bob" in content
+        assert "他人の投稿" in content
+
+    def test_appends_to_existing_file_and_deduplicates(self, tmp_path, sample_tweet):
+        write_markdown_files([sample_tweet], {}, tmp_path, "testuser")
+        like1 = make_tweet(
+            id="901",
+            text="いいね1",
+            created_at="2026-02-20T01:00:00+00:00",
+            author_id="10",
+        )
+        like2 = make_tweet(
+            id="902",
+            text="いいね2",
+            created_at="2026-02-20T02:00:00+00:00",
+            author_id="20",
+        )
+        includes = {
+            "users": [
+                {"id": "10", "username": "alice"},
+                {"id": "20", "username": "bob"},
+            ]
+        }
+
+        written1 = write_liked_markdown_files([like1], includes, tmp_path)
+        assert len(written1) == 1
+
+        # 同じ like1 を再実行しても重複せず、like2 だけ追記される
+        written2 = write_liked_markdown_files([like1, like2], includes, tmp_path)
+        assert len(written2) == 1
+
+        # すべて既存なら書き込みなし
+        written3 = write_liked_markdown_files([like1, like2], includes, tmp_path)
+        assert written3 == []
+
+        content = (tmp_path / "x-post-2026-02-20.md").read_text(encoding="utf-8")
+        assert content.count("## Likes") == 1
+        assert content.count("status/901") == 1
+        assert content.count("status/902") == 1
+
+
+class TestFilterRetweetedLikes:
+    def test_excludes_by_retweeted_id(self):
+        likes = [
+            make_tweet(id="100", text="RT済み", author_id="10"),
+            make_tweet(id="200", text="未RT", author_id="20"),
+        ]
+        includes = {
+            "users": [
+                {"id": "10", "username": "alice"},
+                {"id": "20", "username": "bob"},
+            ]
+        }
+        filtered = filter_retweeted_likes(likes, includes, retweeted_ids={"100"})
+        assert [t["id"] for t in filtered] == ["200"]
+
+    def test_excludes_by_markdown_rt_signature(self, tmp_path, sample_retweet, sample_includes):
+        # sample_retweet は other_user の「元のツイート内容」を RT している
+        write_markdown_files([sample_retweet], sample_includes, tmp_path, "testuser")
+
+        likes = [
+            make_tweet(
+                id="999",
+                text="元のツイート内容",
+                created_at="2026-02-20T00:00:00+00:00",
+                author_id="50000",
+            ),
+            make_tweet(
+                id="777",
+                text="別のツイート",
+                created_at="2026-02-20T00:00:00+00:00",
+                author_id="50000",
+            ),
+        ]
+        filtered = filter_retweeted_likes(
+            likes, sample_includes, retweeted_ids=set(), output_dir=tmp_path
+        )
+        assert [t["id"] for t in filtered] == ["777"]

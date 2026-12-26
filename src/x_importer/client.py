@@ -19,6 +19,7 @@ class FetchResult:
     includes: dict = field(default_factory=dict)
     request_count: int = 0
     from_cache: bool = False
+    api_reads: int = 0
 
 
 def create_client() -> tweepy.Client:
@@ -73,6 +74,43 @@ def _media_to_dict(media: tweepy.Media) -> dict:
     return dict(media.data)
 
 
+_TWEET_FIELDS = [
+    "created_at",
+    "public_metrics",
+    "entities",
+    "referenced_tweets",
+    "author_id",
+    "attachments",
+    "note_tweet",
+    "article",
+]
+
+_MEDIA_FIELDS = ["url", "type", "variants", "preview_image_url"]
+
+
+def _merge_response_includes(result: FetchResult, response_includes: dict | None) -> None:
+    if not response_includes:
+        return
+    for key, values in response_includes.items():
+        id_field = "media_key" if key == "media" else "id"
+        existing_ids = {
+            item[id_field] for item in result.includes.get(key, [])
+        }
+        for item in values:
+            if isinstance(item, tweepy.Tweet):
+                d = _tweet_to_dict(item)
+            elif isinstance(item, tweepy.User):
+                d = _user_to_dict(item)
+            elif isinstance(item, tweepy.Media):
+                d = _media_to_dict(item)
+            else:
+                d = {"id": str(item.id)}
+            item_id = d.get(id_field, d.get("id", ""))
+            if item_id not in existing_ids:
+                result.includes.setdefault(key, []).append(d)
+                existing_ids.add(item_id)
+
+
 def fetch_user_tweets(
     client: tweepy.Client,
     user_id: str,
@@ -88,16 +126,7 @@ def fetch_user_tweets(
             start_time=start_time.isoformat(),
             end_time=end_time.isoformat(),
             max_results=100,
-            tweet_fields=[
-                "created_at",
-                "public_metrics",
-                "entities",
-                "referenced_tweets",
-                "author_id",
-                "attachments",
-                "note_tweet",
-                "article",
-            ],
+            tweet_fields=_TWEET_FIELDS,
             expansions=[
                 "referenced_tweets.id",
                 "referenced_tweets.id.author_id",
@@ -105,33 +134,88 @@ def fetch_user_tweets(
                 "article.cover_media",
                 "article.media_entities",
             ],
-            media_fields=["url", "type", "variants", "preview_image_url"],
+            media_fields=_MEDIA_FIELDS,
             pagination_token=pagination_token,
             user_auth=True,
         )
         result.request_count += 1
 
         if response.data:
+            result.api_reads += len(response.data)
             result.tweets.extend(_tweet_to_dict(t) for t in response.data)
 
-        if response.includes:
-            for key, values in response.includes.items():
-                id_field = "media_key" if key == "media" else "id"
-                existing_ids = {
-                    item[id_field] for item in result.includes.get(key, [])
-                }
-                for item in values:
-                    if isinstance(item, tweepy.Tweet):
-                        d = _tweet_to_dict(item)
-                    elif isinstance(item, tweepy.User):
-                        d = _user_to_dict(item)
-                    elif isinstance(item, tweepy.Media):
-                        d = _media_to_dict(item)
-                    else:
-                        d = {"id": str(item.id)}
-                    item_id = d.get(id_field, d.get("id", ""))
-                    if item_id not in existing_ids:
-                        result.includes.setdefault(key, []).append(d)
+        _merge_response_includes(result, response.includes)
+
+        meta = response.meta or {}
+        pagination_token = meta.get("next_token")
+        if not pagination_token:
+            break
+
+    return result
+
+
+def fetch_liked_tweets(
+    client: tweepy.Client,
+    user_id: str,
+    known_ids: set[str] | None = None,
+    max_tweets: int = 1000,
+) -> FetchResult:
+    """ユーザーがいいねした投稿を新しい順に取得する。
+
+    known_ids に含まれるツイート ID に到達するか、max_tweets 件に達したら終了する。
+    差分取得時（known_ids あり）は初回ページの max_results を抑えて API コストを節約する。
+    """
+    result = FetchResult()
+    seen = known_ids or set()
+    pagination_token: str | None = None
+    first_page = True
+
+    while True:
+        if max_tweets > 0:
+            remaining = max_tweets - len(result.tweets)
+            if remaining <= 0:
+                break
+            page_limit = 20 if (seen and first_page) else 100
+            max_results = max(5, min(page_limit, remaining))
+        else:
+            max_results = 20 if (seen and first_page) else 100
+
+        first_page = False
+
+        response = client.get_liked_tweets(
+            id=user_id,
+            max_results=max_results,
+            tweet_fields=_TWEET_FIELDS,
+            expansions=[
+                "author_id",
+                "referenced_tweets.id",
+                "referenced_tweets.id.author_id",
+                "attachments.media_keys",
+                "article.cover_media",
+                "article.media_entities",
+            ],
+            media_fields=_MEDIA_FIELDS,
+            pagination_token=pagination_token,
+            user_auth=True,
+        )
+        result.request_count += 1
+
+        hit_known = False
+        if response.data:
+            result.api_reads += len(response.data)
+            for t in response.data:
+                d = _tweet_to_dict(t)
+                if d["id"] in seen:
+                    hit_known = True
+                    break
+                result.tweets.append(d)
+                if max_tweets > 0 and len(result.tweets) >= max_tweets:
+                    break
+
+        _merge_response_includes(result, response.includes)
+
+        if hit_known or (max_tweets > 0 and len(result.tweets) >= max_tweets):
+            break
 
         meta = response.meta or {}
         pagination_token = meta.get("next_token")

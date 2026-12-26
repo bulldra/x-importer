@@ -180,3 +180,57 @@ class TestDatesInRange:
         start = datetime(2026, 2, 19, 15, 0, tzinfo=UTC)
         end = datetime(2026, 2, 20, 15, 0, tzinfo=UTC)
         assert cache._dates_in_range(start, end) == ["2026-02-20"]
+
+
+class TestLikesCache:
+    def test_save_and_load_liked_ids_merges(self, tmp_path):
+        with patch.object(cache, "_cache_dir", return_value=tmp_path / ".cache"):
+            assert cache.load_liked_ids() == set()
+            cache.save_liked_ids({"100", "200"})
+            assert cache.load_liked_ids() == {"100", "200"}
+            cache.save_liked_ids({"200", "300"})
+            assert cache.load_liked_ids() == {"100", "200", "300"}
+
+    def test_save_likes_merges_per_date_without_duplicates(self, tmp_path):
+        data1 = _make_data(
+            [{"id": "1", "text": "A", "created_at": "2026-02-20T10:00:00+09:00"}],
+            {"users": [{"id": "10", "username": "alice"}]},
+        )
+        data2 = _make_data(
+            [
+                {"id": "1", "text": "A", "created_at": "2026-02-20T10:00:00+09:00"},
+                {"id": "2", "text": "B", "created_at": "2026-02-20T12:00:00+09:00"},
+            ],
+            {"users": [{"id": "10", "username": "alice"}, {"id": "20", "username": "bob"}]},
+        )
+
+        with patch.object(cache, "_cache_dir", return_value=tmp_path / ".cache"):
+            cache.save_likes(data1)
+            cache.save_likes(data2)
+            loaded = cache.load_likes_for_date("2026-02-20")
+
+        assert loaded is not None
+        assert [t["id"] for t in loaded["tweets"]] == ["1", "2"]
+        assert len(loaded["includes"]["users"]) == 2
+
+    def test_extract_and_load_retweeted_ids(self, tmp_path):
+        data = _make_data([
+            {
+                "id": "10",
+                "text": "RT @alice: hi",
+                "created_at": "2026-02-20T10:00:00+09:00",
+                "referenced_tweets": [{"type": "retweeted", "id": "999"}],
+            },
+            {
+                "id": "11",
+                "text": "quote",
+                "created_at": "2026-02-20T11:00:00+09:00",
+                "referenced_tweets": [{"type": "quoted", "id": "888"}],
+            },
+        ])
+
+        with patch.object(cache, "_cache_dir", return_value=tmp_path / ".cache"):
+            cache.save(data)
+            rt_ids = cache.load_retweeted_ids()
+
+        assert rt_ids == {"999"}

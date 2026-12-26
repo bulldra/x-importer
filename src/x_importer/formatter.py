@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -12,11 +13,16 @@ def _parse_dt(iso_str: str) -> datetime:
     return datetime.fromisoformat(iso_str).astimezone(JST)
 
 
-def _build_ref_map(includes: dict) -> dict[str, dict]:
-    ref_map: dict[str, dict] = {}
+def _build_user_map(includes: dict) -> dict[str, str]:
     user_map: dict[str, str] = {}
     for user in includes.get("users", []):
         user_map[user["id"]] = user.get("username", "")
+    return user_map
+
+
+def _build_ref_map(includes: dict) -> dict[str, dict]:
+    ref_map: dict[str, dict] = {}
+    user_map = _build_user_map(includes)
     for tweet in includes.get("tweets", []):
         tweet["_author_username"] = user_map.get(tweet.get("author_id", ""), "")
         ref_map[tweet["id"]] = tweet
@@ -377,6 +383,132 @@ def _filename_for_date(date_str: str) -> str:
     return dt.strftime(config.FILENAME_FORMAT)
 
 
+_LIKES_HEADING_RE = re.compile(r"(?:^|\n)(## Likes\n[\s\S]*)$")
+_STATUS_ID_RE = re.compile(r"https://x\.com/[^/\s)]+/status/(\d+)")
+_RT_BLOCK_RE = re.compile(
+    r"^## \[[^\]]+\]\(https://x\.com/[^)]+\)\n\n> @([A-Za-z0-9_]+):\n>\n> (.+)$",
+    re.MULTILINE,
+)
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _normalize_text_signature(text: str) -> str:
+    """URL や余分な空白を除いた先頭テキスト署名を返す"""
+    first_line = ""
+    for line in text.splitlines():
+        cleaned = _MD_LINK_RE.sub("", line)
+        cleaned = _URL_RE.sub("", cleaned).strip()
+        if cleaned:
+            first_line = cleaned
+            break
+    return re.sub(r"\s+", " ", first_line)[:40]
+
+
+def collect_retweeted_signatures(
+    output_dir: Path,
+    min_date: str | None = None,
+) -> set[tuple[str, str]]:
+    """既存の Markdown ファイルから純粋な RT の (author_lower, text_signature) を収集する"""
+    if not output_dir.exists():
+        return set()
+
+    min_filename = f"{_filename_for_date(min_date)}.md" if min_date else None
+    sigs: set[tuple[str, str]] = set()
+
+    for md_path in sorted(output_dir.glob("*.md")):
+        if min_filename and md_path.name < min_filename:
+            continue
+        try:
+            content = md_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        # ## Likes より前の自分の投稿部分のみ対象
+        likes_match = _LIKES_HEADING_RE.search(content)
+        own_part = content[: likes_match.start()] if likes_match else content
+        for match in _RT_BLOCK_RE.finditer(own_part):
+            author = match.group(1).lower()
+            sig = _normalize_text_signature(match.group(2))
+            if sig:
+                sigs.add((author, sig))
+
+    return sigs
+
+
+def filter_retweeted_likes(
+    liked_tweets: list[dict],
+    includes: dict,
+    retweeted_ids: set[str],
+    output_dir: Path | None = None,
+) -> list[dict]:
+    """リツイートと重複するいいねを除外して返す。
+
+    1. retweeted_ids との厳密な ID 一致
+    2. output_dir 内の既存 Markdown の純粋な RT ブロックとの (author, 先頭本文) 一致
+    """
+    if not liked_tweets:
+        return []
+
+    user_map = _build_user_map(includes)
+
+    rt_sigs: set[tuple[str, str]] = set()
+    if output_dir is not None:
+        dates = [
+            _parse_dt(t["created_at"]).strftime("%Y-%m-%d")
+            for t in liked_tweets
+            if t.get("created_at")
+        ]
+        min_date = min(dates) if dates else None
+        rt_sigs = collect_retweeted_signatures(output_dir, min_date=min_date)
+
+    filtered: list[dict] = []
+    for tweet in liked_tweets:
+        if tweet["id"] in retweeted_ids:
+            continue
+        if rt_sigs:
+            author = user_map.get(tweet.get("author_id", ""), "").lower()
+            note = tweet.get("note_tweet")
+            raw_text = note.get("text", tweet.get("text", "")) if note else tweet.get("text", "")
+            sig = _normalize_text_signature(raw_text)
+            if author and sig and (author, sig) in rt_sigs:
+                continue
+        filtered.append(tweet)
+
+    return filtered
+
+
+def _extract_likes_section(content: str) -> str | None:
+    """Markdown から `## Likes` セクション以降を抽出する"""
+    match = _LIKES_HEADING_RE.search(content)
+    if not match:
+        return None
+    return match.group(1).rstrip()
+
+
+def format_liked_tweet(
+    tweet: dict,
+    user_map: dict[str, str],
+    ref_map: dict[str, dict],
+    media_map: dict[str, str] | None = None,
+) -> str:
+    """いいねした投稿1件を Markdown 変換する"""
+    dt_jst = _parse_dt(tweet["created_at"])
+    heading = dt_jst.strftime(config.HEADING_FORMAT)
+    author = user_map.get(tweet.get("author_id", ""), "")
+    if author:
+        tweet_url = f"https://x.com/{author}/status/{tweet['id']}"
+        author_suffix = f" @{author}"
+    else:
+        tweet_url = f"https://x.com/i/status/{tweet['id']}"
+        author_suffix = ""
+
+    lines: list[str] = []
+    lines.append(f"### [{heading}]({tweet_url}){author_suffix}")
+    lines.append("")
+    lines.extend(_format_tweet_body(tweet, ref_map, media_map=media_map))
+    return "\n".join(lines).rstrip()
+
+
 def write_markdown_files(
     tweets: list[dict],
     includes: dict,
@@ -394,7 +526,78 @@ def write_markdown_files(
         content = format_day(date_str, groups[date_str], username, ref_map, media_map)
         filename = _filename_for_date(date_str)
         file_path = output_dir / f"{filename}.md"
+        if file_path.exists():
+            existing_likes = _extract_likes_section(
+                file_path.read_text(encoding="utf-8")
+            )
+            if existing_likes:
+                content = content.rstrip() + "\n\n---\n\n" + existing_likes + "\n"
         file_path.write_text(content, encoding="utf-8")
         written_files.append(file_path)
+
+    return written_files
+
+
+def write_liked_markdown_files(
+    liked_tweets: list[dict],
+    includes: dict,
+    output_dir: Path,
+    media_map: dict[str, str] | None = None,
+) -> list[Path]:
+    """いいねした投稿を元の投稿日 (JST) のファイルに `## Likes` セクションとして追記・作成する"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    user_map = _build_user_map(includes)
+    ref_map = _build_ref_map(includes)
+    groups = group_tweets_by_date(liked_tweets)
+    written_files: list[Path] = []
+
+    for date_str in sorted(groups.keys()):
+        day_likes = groups[date_str]
+        filename = _filename_for_date(date_str)
+        file_path = output_dir / f"{filename}.md"
+
+        if file_path.exists():
+            existing = file_path.read_text(encoding="utf-8")
+            likes_section = _extract_likes_section(existing)
+            existing_ids = (
+                set(_STATUS_ID_RE.findall(likes_section)) if likes_section else set()
+            )
+            new_likes = [t for t in day_likes if t["id"] not in existing_ids]
+            if not new_likes:
+                continue
+
+            entries = [
+                format_liked_tweet(t, user_map, ref_map, media_map) for t in new_likes
+            ]
+            entries_block = "\n\n---\n\n".join(entries)
+            if likes_section is not None:
+                updated = existing.rstrip() + "\n\n---\n\n" + entries_block + "\n"
+            else:
+                updated = (
+                    existing.rstrip() + "\n\n---\n\n## Likes\n\n" + entries_block + "\n"
+                )
+            file_path.write_text(updated, encoding="utf-8")
+            written_files.append(file_path)
+        else:
+            entries = [
+                format_liked_tweet(t, user_map, ref_map, media_map) for t in day_likes
+            ]
+            entries_block = "\n\n---\n\n".join(entries)
+            content = "\n".join(
+                [
+                    "---",
+                    f"date: {date_str}",
+                    "type: x-posts",
+                    "---",
+                    "",
+                    "## Likes",
+                    "",
+                    entries_block,
+                    "",
+                ]
+            )
+            file_path.write_text(content, encoding="utf-8")
+            written_files.append(file_path)
 
     return written_files
