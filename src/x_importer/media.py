@@ -1,4 +1,5 @@
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -8,6 +9,8 @@ logger = logging.getLogger("x_importer")
 
 MEDIA_DIR_NAME = "media"
 _TIMEOUT = 30
+_SAFE_MEDIA_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ALLOWED_SCHEMES = {"http", "https"}
 
 
 def _best_video_url(variants: list[dict]) -> str | None:
@@ -100,15 +103,26 @@ def download_media_for_tweets(
     result: dict[str, str] = {}
 
     for media_key in needed_keys:
+        if not _SAFE_MEDIA_KEY_RE.match(media_key):
+            logger.warning("不正な media_key をスキップ: %s", media_key)
+            continue
+
         media = media_map[media_key]
         url = _media_url(media)
         if not url:
             logger.debug("ダウンロード URL なし: %s", media_key)
             continue
 
+        if urlparse(url).scheme.lower() not in _ALLOWED_SCHEMES:
+            logger.warning("非対応スキームのメディア URL をスキップ: %s", url)
+            continue
+
         ext = _extension_from_url(url)
         filename = f"{media_key}.{ext}"
         file_path = media_dir / filename
+        if not file_path.resolve().is_relative_to(media_dir.resolve()):
+            logger.warning("不正なメディア保存パスをスキップ: %s", filename)
+            continue
         relative_path = f"{MEDIA_DIR_NAME}/{filename}"
 
         if file_path.exists():
@@ -125,11 +139,12 @@ def download_media_for_tweets(
                     resp = requests.get(alt_url, timeout=_TIMEOUT, stream=True)
             resp.raise_for_status()
             with open(file_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    f.write(chunk)
+                f.writelines(resp.iter_content(chunk_size=8192))
             logger.info("メディア取得: %s (%s)", relative_path, media.get("type", ""))
             result[media_key] = relative_path
-        except Exception as e:
+        except (requests.RequestException, OSError) as e:
+            if file_path.exists():
+                file_path.unlink(missing_ok=True)
             logger.warning("メディア取得失敗: %s (%s)", url, e)
 
     return result

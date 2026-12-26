@@ -53,8 +53,8 @@ def group_tweets_by_date(tweets: list[dict]) -> dict[str, list[dict]]:
         dt_jst = _parse_dt(tweet["created_at"])
         date_key = dt_jst.strftime("%Y-%m-%d")
         groups[date_key].append(tweet)
-    for date_key in groups:
-        groups[date_key].sort(key=lambda t: t["created_at"])
+    for day_tweets in groups.values():
+        day_tweets.sort(key=lambda t: t["created_at"])
     return dict(groups)
 
 

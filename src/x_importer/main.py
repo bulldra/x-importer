@@ -254,7 +254,8 @@ def main() -> None:
         logger.info("完了")
         return
 
-    assert start is not None and end is not None  # API モードでは必ず設定済み
+    if start is None or end is None:
+        raise ValueError("API モードでは取得期間が必須です")
 
     start_jst = start.astimezone(JST)
     end_jst = end.astimezone(JST)

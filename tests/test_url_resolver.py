@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from x_importer.url_resolver import (
     _is_private_host,
     _is_x_url,
@@ -65,7 +67,7 @@ class TestFetchTitle:
     @patch("x_importer.url_resolver._is_private_host", return_value=False)
     @patch("x_importer.url_resolver._create_session")
     def test_returns_none_on_error(self, mock_session, mock_private):
-        mock_session.return_value.get.side_effect = Exception("timeout")
+        mock_session.return_value.get.side_effect = requests.Timeout("timeout")
         assert fetch_title("https://example.com") is None
 
     @patch("x_importer.url_resolver._is_private_host", return_value=False)
@@ -81,6 +83,22 @@ class TestFetchTitle:
     @patch("x_importer.url_resolver._is_private_host", return_value=True)
     def test_skips_private_host(self, mock_private):
         assert fetch_title("http://192.168.1.1/admin") is None
+
+    def test_skips_non_http_scheme(self):
+        assert fetch_title("file:///etc/passwd") is None
+        assert fetch_title("javascript:alert(1)") is None
+
+    @patch("x_importer.url_resolver._create_session")
+    @patch("x_importer.url_resolver._is_private_host")
+    def test_blocks_redirect_to_private_host(self, mock_private, mock_session):
+        mock_private.side_effect = [False, True]
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {"location": "http://127.0.0.1/secret"}
+        mock_session.return_value.get.return_value = redirect_resp
+
+        assert fetch_title("https://public.example.com/go") is None
+        assert mock_session.return_value.get.call_count == 1
 
 
 class TestResolveTitlesInTweets:

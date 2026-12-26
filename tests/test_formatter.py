@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from x_importer.formatter import (
     _build_ref_map,
     _build_self_reply_chains,

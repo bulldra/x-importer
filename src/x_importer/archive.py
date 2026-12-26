@@ -151,7 +151,7 @@ def _build_media_map(
     return media_map
 
 
-def _find_archive_dir(archive_path: Path, temp_dir: str) -> Path:
+def _find_archive_dir(temp_dir: str) -> Path:
     """ZIP 展開後のアーカイブルートを特定する。"""
     archive_dir = Path(temp_dir)
     # 展開後の唯一のサブディレクトリがあればそれをルートとする
@@ -159,6 +159,17 @@ def _find_archive_dir(archive_path: Path, temp_dir: str) -> Path:
     if len(subdirs) == 1:
         return subdirs[0]
     return archive_dir
+
+
+def _safe_extract_zip(archive_path: Path, dest_dir: str) -> None:
+    """パストラバーサル（Zip Slip）を防止しつつ ZIP を展開する。"""
+    dest_root = Path(dest_dir).resolve()
+    with zipfile.ZipFile(archive_path) as zf:
+        for member in zf.infolist():
+            target = (dest_root / member.filename).resolve()
+            if not target.is_relative_to(dest_root):
+                raise ValueError(f"不正な ZIP パスを検出しました: {member.filename}")
+        zf.extractall(dest_root)
 
 
 def parse_archive(
@@ -185,55 +196,59 @@ def parse_archive(
         if archive_path.suffix != ".zip":
             raise ValueError(f"ZIP ファイルを指定してください: {archive_path}")
         temp_dir = tempfile.mkdtemp()
-        with zipfile.ZipFile(archive_path) as zf:
-            zf.extractall(temp_dir)
-        archive_dir = _find_archive_dir(archive_path, temp_dir)
 
-    username = _get_username(archive_dir)
+    try:
+        if temp_dir is not None:
+            _safe_extract_zip(archive_path, temp_dir)
+            archive_dir = _find_archive_dir(temp_dir)
 
-    # tweets.js を探す（新旧両方の命名に対応）
-    tweets_js: Path | None = None
-    for candidate in ("tweets.js", "tweet.js"):
-        path = archive_dir / "data" / candidate
-        if path.exists():
-            tweets_js = path
-            break
-    if tweets_js is None:
-        raise FileNotFoundError(
-            f"tweets.js が見つかりません: {archive_dir / 'data'}"
-        )
+        username = _get_username(archive_dir)
 
-    tweets_raw = _parse_js_file(tweets_js.read_text(encoding="utf-8"))
+        # tweets.js を探す（新旧両方の命名に対応）
+        tweets_js: Path | None = None
+        for candidate in ("tweets.js", "tweet.js"):
+            path = archive_dir / "data" / candidate
+            if path.exists():
+                tweets_js = path
+                break
+        if tweets_js is None:
+            raise FileNotFoundError(
+                f"tweets.js が見つかりません: {archive_dir / 'data'}"
+            )
 
-    # 全ツイートを内部形式に変換（インクルード用マップ）
-    all_tweets = [_convert_tweet(td, username) for td in tweets_raw]
-    all_tweet_map = {t["id"]: t for t in all_tweets}
+        tweets_raw = _parse_js_file(tweets_js.read_text(encoding="utf-8"))
 
-    # 日付フィルタリング
-    if start or end:
-        filtered: list[dict] = []
-        for tweet in all_tweets:
-            dt = datetime.fromisoformat(tweet["created_at"]).astimezone(UTC)
-            if start and dt < start:
-                continue
-            if end and dt >= end:
-                continue
-            filtered.append(tweet)
-        tweets = filtered
-    else:
-        tweets = all_tweets
+        # 全ツイートを内部形式に変換
+        all_tweets = [_convert_tweet(td, username) for td in tweets_raw]
 
-    # includes.tweets: メインリスト以外の全ツイート（参照ツイートとして使用）
-    main_ids = {t["id"] for t in tweets}
-    includes_tweets = [t for t in all_tweets if t["id"] not in main_ids]
+        # 日付フィルタリング
+        if start or end:
+            filtered: list[dict] = []
+            for tweet in all_tweets:
+                dt = datetime.fromisoformat(tweet["created_at"]).astimezone(UTC)
+                if start and dt < start:
+                    continue
+                if end and dt >= end:
+                    continue
+                filtered.append(tweet)
+            tweets = filtered
+        else:
+            tweets = all_tweets
 
-    includes = {
-        "users": [{"id": "", "username": username}],
-        "tweets": includes_tweets,
-        "media": [],
-    }
+        # includes.tweets: メインリスト以外の全ツイート（参照ツイートとして使用）
+        main_ids = {t["id"] for t in tweets}
+        includes_tweets = [t for t in all_tweets if t["id"] not in main_ids]
 
-    # メディアマップ構築（ファイルコピー込み）
-    media_map = _build_media_map(tweets_raw, archive_dir, output_dir)
+        includes = {
+            "users": [{"id": "", "username": username}],
+            "tweets": includes_tweets,
+            "media": [],
+        }
 
-    return tweets, includes, username, media_map
+        # メディアマップ構築（ファイルコピー込み）
+        media_map = _build_media_map(tweets_raw, archive_dir, output_dir)
+
+        return tweets, includes, username, media_map
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)

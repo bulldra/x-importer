@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from x_importer.media import (
     _alt_photo_url,
     _best_video_url,
@@ -135,7 +137,7 @@ class TestDownloadMediaForTweets:
 
     @patch("x_importer.media.requests.get")
     def test_handles_download_failure(self, mock_get, tmp_path):
-        mock_get.side_effect = Exception("Network error")
+        mock_get.side_effect = requests.RequestException("Network error")
 
         tweets = [make_tweet(attachments={"media_keys": ["mk1"]})]
         includes = {
@@ -143,6 +145,26 @@ class TestDownloadMediaForTweets:
         }
         result = download_media_for_tweets(tweets, includes, tmp_path)
         assert result == {}
+
+    @patch("x_importer.media.requests.get")
+    def test_skips_unsafe_media_key(self, mock_get, tmp_path):
+        tweets = [make_tweet(attachments={"media_keys": ["../evil"]})]
+        includes = {
+            "media": [{"media_key": "../evil", "type": "photo", "url": "https://pbs.twimg.com/media/abc.jpg"}]
+        }
+        result = download_media_for_tweets(tweets, includes, tmp_path)
+        assert result == {}
+        mock_get.assert_not_called()
+
+    @patch("x_importer.media.requests.get")
+    def test_skips_non_http_media_url(self, mock_get, tmp_path):
+        tweets = [make_tweet(attachments={"media_keys": ["mk1"]})]
+        includes = {
+            "media": [{"media_key": "mk1", "type": "photo", "url": "file:///etc/passwd"}]
+        }
+        result = download_media_for_tweets(tweets, includes, tmp_path)
+        assert result == {}
+        mock_get.assert_not_called()
 
     @patch("x_importer.media.requests.get")
     def test_collects_referenced_tweet_media(self, mock_get, tmp_path):
